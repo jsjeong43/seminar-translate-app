@@ -202,19 +202,38 @@ def _build_properties(row: dict, did_diff: bool) -> dict:
     return props
 
 
-def push_to_notion(notion: NotionClient, db_id: str, row: dict, did_diff: bool):
+def resolve_data_source_id(notion: NotionClient, db_id: str) -> str:
+    """최신 Notion API(2025-09-03~)는 DB가 여러 data source를 가질 수 있어,
+    쿼리/생성 시 database_id 대신 data_source_id를 사용한다."""
+    db = notion.databases.retrieve(db_id)
+    sources = db.get("data_sources") or []
+    if not sources:
+        raise RuntimeError("이 데이터베이스에서 data source를 찾지 못했습니다.")
+    return sources[0]["id"]
+
+
+def _query_ds(notion: NotionClient, dsid: str, filt: dict) -> dict:
+    """설치된 notion-client 버전에 상관없이 data source를 쿼리한다."""
+    if hasattr(notion, "data_sources"):
+        return notion.data_sources.query(data_source_id=dsid, filter=filt)
+    # 폴백: 저수준 요청
+    return notion.request(path=f"data_sources/{dsid}/query", method="POST", body={"filter": filt})
+
+
+def push_to_notion(notion: NotionClient, dsid: str, row: dict, did_diff: bool):
     """슬라이드 번호로 기존 행을 찾아 있으면 update, 없으면 create."""
-    q = notion.databases.query(
-        database_id=db_id,
-        filter={"property": "슬라이드 번호", "number": {"equals": row["슬라이드 번호"]}},
-    )
+    q = _query_ds(notion, dsid,
+                  {"property": "슬라이드 번호", "number": {"equals": row["슬라이드 번호"]}})
     props = _build_properties(row, did_diff)
     if q.get("results"):
         page_id = q["results"][0]["id"]
         notion.pages.update(page_id=page_id, properties=props)
         return "updated"
     else:
-        notion.pages.create(parent={"database_id": db_id}, properties=props)
+        notion.pages.create(
+            parent={"type": "data_source_id", "data_source_id": dsid},
+            properties=props,
+        )
         return "created"
 
 
@@ -335,7 +354,7 @@ if run and uploaded is not None:
             notion = NotionClient(auth=token)
             # 연결/토큰/DB ID 즉시 검증
             try:
-                notion.databases.retrieve(db_id)
+                dsid = resolve_data_source_id(notion, db_id)
                 st.success("Notion DB 연결 확인 완료 ✅")
             except Exception as e:
                 st.error(
@@ -351,7 +370,7 @@ if run and uploaded is not None:
             ok, fail = 0, 0
             for r in rows:
                 try:
-                    result = push_to_notion(notion, db_id, r, did_diff=run_diff)
+                    result = push_to_notion(notion, dsid, r, did_diff=run_diff)
                     ok += 1
                 except Exception as e:
                     fail += 1
