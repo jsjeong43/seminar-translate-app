@@ -1,291 +1,366 @@
-"""
-온라인 세미나 영문화 파이프라인 — Streamlit 앱
-PPTX 업로드 → 노트/오디오 추출 → Whisper STT → 후처리
-→ [3단계 레이어1] AI Diff 분류(등급/요약/검수/확정초안) → Notion DB 기록
-"""
-import os, io, csv, re, json, zipfile, tempfile, shutil
-import xml.etree.ElementTree as ET
+# app.py
+import io
+import os
+import re
+import csv
+import json
+import zipfile
+import tempfile
+import traceback
 
 import streamlit as st
 from pptx import Presentation
 from openai import OpenAI
 from notion_client import Client as NotionClient
 
-# ===================== 설정/시크릿 로드 =====================
-st.set_page_config(page_title="세미나 영문화 파이프라인", page_icon="🎙️", layout="wide")
-openai_client = OpenAI(api_key=st.secrets["OPENAI_API_KEY"])
-AUDIO_EXT = r"\.(m4a|mp3|wav|mpa|aac|wma)$"
+# ─────────────────────────────────────────────────────────────
+# 0. 설정값 / 상수
+# ─────────────────────────────────────────────────────────────
+st.set_page_config(page_title="온라인 세미나 영문화 파이프라인", page_icon="🎙️", layout="wide")
 
-# 차이 등급 코드 → Notion select 옵션명 매핑
-GRADE_MAP = {"없음": "없음", "A": "A (필러)", "B": "B (표현차이)", "C": "C (내용차이)"}
+AUDIO_EXTS = {"m4a", "mp3", "wav", "mpa", "aac", "wma"}
+MAX_TEXT = 2000  # Notion rich_text 항목당 최대 길이
 
-# ===================== [1단계] 에셋 추출 =====================
-def extract_assets(pptx_bytes, workdir):
+# 모델이 반환하는 등급 토큰 → Notion select 옵션명(정확히 일치해야 함)
+GRADE_MAP = {
+    "없음": "없음",
+    "A": "A (필러)",
+    "B": "B (표현차이)",
+    "C": "C (내용차이)",
+}
+
+# 상태(status) 옵션명
+STATUS_STT = "STT+클린완료"
+STATUS_DIFF = "Diff완료"
+
+CLEAN_SYSTEM = (
+    "너는 한국어 STT 전사 후처리기다. 입력된 전사문에서 의미를 절대 바꾸지 말고, "
+    "'음', '어', '그' 같은 필러와 중복 발화, 명백한 오탈자만 정리해 자연스러운 문장으로 만들어라. "
+    "내용 추가/삭제/요약 금지. 결과 텍스트만 출력."
+)
+
+DIFF_SYSTEM = (
+    "너는 온라인 세미나 대본 검수 AI다. 같은 슬라이드의 '원본 대본(노트)'과 '실제 녹음 전사'를 비교한다.\n"
+    "원칙: 실제 녹음이 사실 기준(ground truth)이다. 대본은 보정 대상이며, 명백한 말실수만 대본으로 정정한다.\n"
+    "차이를 다음 등급으로 분류한다:\n"
+    "- 없음: 사실상 동일\n"
+    "- A: 의미 없는 필러/군더더기 차이뿐\n"
+    "- B: 어순·어투만 다르고 의미 동일\n"
+    "- C: 정보가 추가/삭제/수정됨 (사람 검수 필요)\n"
+    "확정 KR 대본은 녹음을 기준으로 대본을 반영해 자연스럽게 병합하되, 없는 내용을 지어내지 마라.\n"
+    "C등급이면 kr_final 앞에 '[검수요망] '을 붙여라.\n"
+    'JSON만 출력: {"grade":"없음|A|B|C","summary":"한줄 차이요약","needs_review":true|false,"kr_final":"확정 KR 대본"}'
+)
+
+
+# ─────────────────────────────────────────────────────────────
+# 1. 에셋 추출 (슬라이드 노트 + 녹음 오디오)
+# ─────────────────────────────────────────────────────────────
+def extract_assets(pptx_bytes: bytes, workdir: str):
+    """python-pptx로 슬라이드별 노트와 임베드 오디오를 추출한다.
+    오디오는 슬라이드 객체의 관계(rels)에서 직접 찾으므로 노트와 슬라이드 번호가 정확히 매칭된다."""
     audio_dir = os.path.join(workdir, "audio")
     os.makedirs(audio_dir, exist_ok=True)
 
     prs = Presentation(io.BytesIO(pptx_bytes))
-    notes = {}
-    for i, slide in enumerate(prs.slides, start=1):
-        txt = ""
-        if slide.has_notes_slide:
-            txt = slide.notes_slide.notes_text_frame.text.strip()
-        notes[i] = txt
-
-    audio_map = {}
-    with zipfile.ZipFile(io.BytesIO(pptx_bytes)) as z:
-        rels_files = [n for n in z.namelist()
-                      if re.match(r"ppt/slides/_rels/slide\d+\.xml\.rels", n)]
-        for rels in rels_files:
-            slide_no = int(re.search(r"slide(\d+)\.xml\.rels", rels).group(1))
-            tree = ET.fromstring(z.read(rels))
-            for rel in tree:
-                target = rel.attrib.get("Target", "")
-                if re.search(AUDIO_EXT, target, re.I):
-                    media = os.path.basename(target)
-                    ext = media.split(".")[-1]
-                    out_name = f"slide_{slide_no:02d}.{ext}"
-                    try:
-                        with z.open(f"ppt/media/{media}") as src, \
-                             open(os.path.join(audio_dir, out_name), "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        audio_map[slide_no] = out_name
-                    except KeyError:
-                        pass
-
     rows = []
-    for i in range(1, len(prs.slides) + 1):
-        rows.append({
-            "Slide#": i, "원본대본(노트)": notes.get(i, ""),
-            "녹음파일": audio_map.get(i, "(없음)"),
-            "STT전사": "", "클린전사": "", "차이등급": "", "Diff요약": "",
-            "검수필요": False, "확정KR대본": "", "EN대본": "",
-            "길이초": 0, "상태": "TODO"
-        })
-    return rows, audio_dir
+    for i, slide in enumerate(prs.slides, start=1):
+        # 노트(대본)
+        notes = ""
+        if slide.has_notes_slide:
+            notes = (slide.notes_slide.notes_text_frame.text or "").strip()
 
-# ===================== [2단계] STT + 세그먼트 + 후처리 =====================
-def clean_transcript(raw_text):
-    if not raw_text.strip():
+        # 오디오
+        audio_path, audio_name = None, ""
+        for rel in slide.part.rels.values():
+            if rel.is_external:
+                continue
+            if ("audio" in rel.reltype) or ("media" in rel.reltype):
+                part = rel.target_part
+                ext = str(part.partname).split(".")[-1].lower()
+                if ext in AUDIO_EXTS:
+                    audio_name = f"slide_{i:02d}.{ext}"
+                    audio_path = os.path.join(audio_dir, audio_name)
+                    with open(audio_path, "wb") as f:
+                        f.write(part.blob)
+                    break
+
+        rows.append({
+            "슬라이드 번호": i,
+            "슬라이드": f"슬라이드 {i:02d}",
+            "원본 대본(노트)": notes,
+            "녹음 파일": audio_name,
+            "_audio_path": audio_path,
+            "STT 전사(원본)": "",
+            "클린 전사": "",
+            "길이(초)": None,
+            "차이 등급": "",
+            "Diff 요약": "",
+            "검수 필요": False,
+            "확정 KR 대본": "",
+        })
+    return rows
+
+
+# ─────────────────────────────────────────────────────────────
+# 2. STT 전사 (+ 세그먼트 타임스탬프 저장) & 후처리
+# ─────────────────────────────────────────────────────────────
+def transcribe(client: OpenAI, audio_path: str, notes: str, seg_dir: str, slide_no: int):
+    with open(audio_path, "rb") as f:
+        resp = client.audio.transcriptions.create(
+            model="whisper-1",
+            file=f,
+            language="ko",
+            prompt=(notes or "")[:900],          # 슬라이드 대본으로 용어 편향
+            response_format="verbose_json",
+            temperature=0,
+        )
+    text = (resp.text or "").strip()
+    # 세그먼트 타임스탬프 별도 저장 (슬라이드 내부 상대 시간)
+    segments = getattr(resp, "segments", None) or []
+    seg_list = []
+    for s in segments:
+        seg_list.append({
+            "id": getattr(s, "id", None),
+            "start": getattr(s, "start", None),
+            "end": getattr(s, "end", None),
+            "text": getattr(s, "text", ""),
+        })
+    os.makedirs(seg_dir, exist_ok=True)
+    with open(os.path.join(seg_dir, f"slide_{slide_no:02d}.json"), "w", encoding="utf-8") as f:
+        json.dump(seg_list, f, ensure_ascii=False, indent=2)
+
+    duration = getattr(resp, "duration", None)
+    return text, duration
+
+
+def clean_transcript(client: OpenAI, raw: str) -> str:
+    if not raw.strip():
         return ""
-    resp = openai_client.chat.completions.create(
-        model="gpt-4o-mini", temperature=0,
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
+        temperature=0,
         messages=[
-            {"role": "system", "content":
-             "너는 한국어 음성 전사 정리 도우미다. 규칙: "
-             "(1) '어','음','그','이제' 같은 의미 없는 필러와 반복어만 제거. "
-             "(2) 문장부호와 띄어쓰기만 자연스럽게 정리. "
-             "(3) 단어·수치·표현·정보는 절대 바꾸거나 추가·삭제하지 말 것. "
-             "(4) 실제 발화 내용을 그대로 보존. 요약·의역 금지."},
-            {"role": "user", "content": raw_text}])
+            {"role": "system", "content": CLEAN_SYSTEM},
+            {"role": "user", "content": raw},
+        ],
+    )
     return resp.choices[0].message.content.strip()
 
-def transcribe(row, audio_dir, seg_dir):
-    audio_file = row["녹음파일"]
-    if not audio_file or audio_file == "(없음)":
-        return row
-    path = os.path.join(audio_dir, audio_file)
-    if not os.path.exists(path):
-        return row
 
-    with open(path, "rb") as audio:
-        result = openai_client.audio.transcriptions.create(
-            model="whisper-1", file=audio, language="ko",
-            prompt=str(row["원본대본(노트)"])[:900],
-            response_format="verbose_json", temperature=0)
-
-    row["STT전사"] = result.text.strip()
-    row["길이초"] = round(getattr(result, "duration", 0) or 0, 2)
-
-    segs = [{"id": s.id, "start": round(s.start, 2),
-             "end": round(s.end, 2), "text": s.text.strip()}
-            for s in (result.segments or [])]
-    os.makedirs(seg_dir, exist_ok=True)
-    with open(os.path.join(seg_dir, f"slide_{int(row['Slide#']):02d}.json"),
-              "w", encoding="utf-8") as sf:
-        json.dump({"slide": row["Slide#"], "duration": row["길이초"],
-                   "segments": segs}, sf, ensure_ascii=False, indent=2)
-
-    row["클린전사"] = clean_transcript(row["STT전사"])
-    row["상태"] = "STT+클린완료"
-    return row
-
-# ===================== [3단계 레이어1] AI Diff 분류 =====================
-DIFF_SYSTEM = """너는 발표 대본 정합 검수자다.
-[원본 대본]은 발표자가 미리 써둔 슬라이드 노트이고, [실제 녹음 전사]는 발표자가 실제로 말한 내용이다.
-둘을 비교해 아래 JSON만 출력하라.
-
-판정 규칙:
-- grade "없음": 사실상 동일 (무시 가능한 차이도 없음)
-- grade "A": 의미 없는 필러/군더더기 차이뿐 (내용 동일)
-- grade "B": 어순·어투 등 표현만 다름, 의미·정보는 동일
-- grade "C": 정보가 추가/삭제/수정됨 (수치·사례·설명 등 실질 내용 차이)
-
-원칙:
-- 실제 녹음을 '사실 기준(ground truth)'으로 삼는다. 발표자가 즉흥적으로 더한 유익한 내용은 확정본에 반영.
-- 단, 명백한 말실수(사실·수치 오류)는 원본 대본으로 보정.
-- 내용을 창작하지 말 것. 요약·의역 금지.
-
-출력 JSON 키:
-- "grade": "없음"|"A"|"B"|"C"
-- "diff_summary": 차이를 1~2문장으로 (한국어). 차이 없으면 "차이 없음"
-- "needs_review": grade가 "C"면 true, 아니면 false
-- "final_kr_draft": 확정 한국어 대본. A·B·없음은 자연스러운 확정본. C는 최선의 초안(문장 앞에 "[검수요망] " 표기)
-"""
-
-def diff_classify(row, model="gpt-4o"):
-    original = (row["원본대본(노트)"] or "").strip()
-    spoken = (row["클린전사"] or "").strip()
-
-    # 녹음이 없으면 비교 불가 → 원본 대본을 그대로 확정 초안으로
-    if not spoken:
-        row["차이등급"] = "없음"
-        row["Diff요약"] = "녹음 없음 (원본 대본 사용)"
-        row["검수필요"] = False
-        row["확정KR대본"] = original
-        row["상태"] = "Diff완료"
-        return row
-
-    resp = openai_client.chat.completions.create(
-        model=model, temperature=0,
+# ─────────────────────────────────────────────────────────────
+# 3. Diff 비교/분류 (레이어 1 — AI 1차 자동 처리)
+# ─────────────────────────────────────────────────────────────
+def diff_classify(client: OpenAI, row: dict, model: str = "gpt-4o") -> dict:
+    user = (
+        f"[원본 대본(노트)]\n{row.get('원본 대본(노트)','')}\n\n"
+        f"[실제 녹음 전사(클린)]\n{row.get('클린 전사','')}"
+    )
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=0,
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": DIFF_SYSTEM},
-            {"role": "user", "content":
-             f"[원본 대본]\n{original}\n\n[실제 녹음 전사]\n{spoken}"}])
+            {"role": "user", "content": user},
+        ],
+    )
+    data = json.loads(resp.choices[0].message.content)
+    grade = str(data.get("grade", "")).strip()
+    return {
+        "차이 등급": GRADE_MAP.get(grade, ""),
+        "Diff 요약": str(data.get("summary", "")).strip(),
+        "검수 필요": bool(data.get("needs_review", grade == "C")),
+        "확정 KR 대본": str(data.get("kr_final", "")).strip(),
+    }
 
-    try:
-        data = json.loads(resp.choices[0].message.content)
-    except Exception:
-        data = {"grade": "C", "diff_summary": "파싱 실패-수동 확인 필요",
-                "needs_review": True, "final_kr_draft": spoken}
 
-    grade = data.get("grade", "C")
-    row["차이등급"] = grade
-    row["Diff요약"] = data.get("diff_summary", "")
-    row["검수필요"] = bool(data.get("needs_review", grade == "C"))
-    row["확정KR대본"] = data.get("final_kr_draft", "")
-    row["상태"] = "Diff완료"
-    return row
+# ─────────────────────────────────────────────────────────────
+# 4. Notion 기록 (upsert: 슬라이드 번호 기준)
+# ─────────────────────────────────────────────────────────────
+def _rt(text: str):
+    return [{"type": "text", "text": {"content": (text or "")[:MAX_TEXT]}}]
 
-# ===================== Notion DB 기록 (upsert) =====================
-def push_to_notion(rows):
-    notion = NotionClient(auth=st.secrets["NOTION_TOKEN"])
-    db_id = st.secrets["NOTION_DB_ID"]
 
-    def rt(v): return [{"text": {"content": str(v)[:2000]}}]
+def _build_properties(row: dict, did_diff: bool) -> dict:
+    props = {
+        "슬라이드": {"title": _rt(row.get("슬라이드", ""))},
+        "슬라이드 번호": {"number": row.get("슬라이드 번호")},
+        "원본 대본(노트)": {"rich_text": _rt(row.get("원본 대본(노트)", ""))},
+        "STT 전사(원본)": {"rich_text": _rt(row.get("STT 전사(원본)", ""))},
+        "클린 전사": {"rich_text": _rt(row.get("클린 전사", ""))},
+        "녹음 파일": {"rich_text": _rt(row.get("녹음 파일", ""))},
+        "검수 필요": {"checkbox": bool(row.get("검수 필요", False))},
+        "Diff 요약": {"rich_text": _rt(row.get("Diff 요약", ""))},
+        "확정 KR 대본": {"rich_text": _rt(row.get("확정 KR 대본", ""))},
+        "상태": {"status": {"name": STATUS_DIFF if did_diff else STATUS_STT}},
+    }
+    if row.get("길이(초)") is not None:
+        props["길이(초)"] = {"number": round(float(row["길이(초)"]), 1)}
+    if row.get("차이 등급"):
+        props["차이 등급"] = {"select": {"name": row["차이 등급"]}}
+    return props
 
-    for row in rows:
-        props = {
-            "슬라이드":        {"title": rt(f"Slide {int(row['Slide#']):02d}")},
-            "슬라이드 번호":    {"number": int(row["Slide#"])},
-            "원본 대본(노트)":  {"rich_text": rt(row["원본대본(노트)"])},
-            "STT 전사(원본)":  {"rich_text": rt(row["STT전사"])},
-            "클린 전사":       {"rich_text": rt(row["클린전사"])},
-            "녹음 파일":       {"rich_text": rt(row["녹음파일"])},
-            "길이(초)":        {"number": row["길이초"]},
-            "상태":           {"status": {"name": row["상태"]}},
-        }
-        # 3단계 결과가 있으면 함께 기록
-        if row.get("차이등급"):
-            props["차이 등급"] = {"select": {"name": GRADE_MAP.get(row["차이등급"], "C (내용차이)")}}
-            props["Diff 요약"] = {"rich_text": rt(row.get("Diff요약", ""))}
-            props["검수 필요"] = {"checkbox": bool(row.get("검수필요", False))}
-            props["확정 KR 대본"] = {"rich_text": rt(row.get("확정KR대본", ""))}
 
-        q = notion.databases.query(
-            database_id=db_id,
-            filter={"property": "슬라이드 번호", "number":
-                    {"equals": int(row["Slide#"])}})
-        if q["results"]:
-            notion.pages.update(page_id=q["results"][0]["id"], properties=props)
-        else:
-            notion.pages.create(parent={"database_id": db_id}, properties=props)
+def push_to_notion(notion: NotionClient, db_id: str, row: dict, did_diff: bool):
+    """슬라이드 번호로 기존 행을 찾아 있으면 update, 없으면 create."""
+    q = notion.databases.query(
+        database_id=db_id,
+        filter={"property": "슬라이드 번호", "number": {"equals": row["슬라이드 번호"]}},
+    )
+    props = _build_properties(row, did_diff)
+    if q.get("results"):
+        page_id = q["results"][0]["id"]
+        notion.pages.update(page_id=page_id, properties=props)
+        return "updated"
+    else:
+        notion.pages.create(parent={"database_id": db_id}, properties=props)
+        return "created"
 
-# ===================== 유틸: CSV/ZIP =====================
-def make_csv(rows):
-    header = ["Slide#", "원본대본(노트)", "녹음파일", "STT전사", "클린전사",
-              "차이등급", "Diff요약", "검수필요", "확정KR대본", "EN대본",
-              "길이초", "상태"]
+
+# ─────────────────────────────────────────────────────────────
+# 5. 산출물 (master.csv / assets.zip)
+# ─────────────────────────────────────────────────────────────
+CSV_COLS = ["슬라이드 번호", "슬라이드", "원본 대본(노트)", "STT 전사(원본)",
+            "클린 전사", "차이 등급", "Diff 요약", "검수 필요", "확정 KR 대본",
+            "길이(초)", "녹음 파일"]
+
+
+def make_csv(rows) -> bytes:
     buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=header, extrasaction="ignore")
-    w.writeheader(); w.writerows(rows)
+    w = csv.DictWriter(buf, fieldnames=CSV_COLS, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: r.get(k, "") for k in CSV_COLS})
     return buf.getvalue().encode("utf-8-sig")
 
-def make_zip(workdir):
+
+def make_zip(workdir: str, csv_bytes: bytes) -> bytes:
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("master.csv", csv_bytes)
         for root, _, files in os.walk(workdir):
-            for f in files:
-                full = os.path.join(root, f)
-                zf.write(full, os.path.relpath(full, workdir))
-    buf.seek(0)
+            for fn in files:
+                fp = os.path.join(root, fn)
+                arc = os.path.relpath(fp, workdir)
+                z.write(fp, arcname=arc)
     return buf.getvalue()
 
-# ===================== UI =====================
-st.title("🎙️ 온라인 세미나 영문화 파이프라인")
-st.caption("PPTX → 대본/오디오 추출 → Whisper 전사 → 후처리 → AI Diff 분류 → Notion 기록")
+
+# ─────────────────────────────────────────────────────────────
+# UI
+# ─────────────────────────────────────────────────────────────
+st.title("🎙️ 온라인 세미나 영문화 파이프라인 (1~3단계)")
 
 with st.sidebar:
     st.header("옵션")
-    do_diff = st.checkbox("3단계 AI Diff 분류 실행", value=True)
+    run_diff = st.checkbox("3단계 AI Diff 분류 실행", value=True)
     diff_model = st.selectbox("Diff 판정 모델", ["gpt-4o", "gpt-4o-mini"], index=0,
                               help="판단 품질은 gpt-4o 권장, 비용 절감은 mini")
-    do_notion = st.checkbox("Notion DB에 기록", value=True)
-    st.info("secrets: OPENAI_API_KEY / NOTION_TOKEN / NOTION_DB_ID")
+    write_to_notion = st.checkbox("Notion DB에 기록", value=True)
+    st.caption("Secrets: OPENAI_API_KEY / NOTION_TOKEN / NOTION_DB_ID")
 
 uploaded = st.file_uploader("온라인 세미나 PPTX 업로드", type=["pptx"])
+run = st.button("🚀 파이프라인 실행", type="primary", disabled=uploaded is None)
 
-if uploaded and st.button("🚀 파이프라인 실행", type="primary"):
-    pptx_bytes = uploaded.read()
-    workdir = tempfile.mkdtemp()
+if run and uploaded is not None:
+    # 키 확인
+    try:
+        openai_key = st.secrets["OPENAI_API_KEY"]
+    except Exception:
+        st.error("OPENAI_API_KEY가 Secrets에 없습니다.")
+        st.stop()
+
+    client = OpenAI(api_key=openai_key)
+    workdir = tempfile.mkdtemp(prefix="seminar_")
     seg_dir = os.path.join(workdir, "segments")
 
-    with st.status("실행 중...", expanded=True) as status:
-        st.write("① 대본·오디오 추출 중...")
-        rows, audio_dir = extract_assets(pptx_bytes, workdir)
-        st.write(f"→ 슬라이드 {len(rows)}개 / 오디오 "
-                 f"{sum(1 for r in rows if r['녹음파일'] != '(없음)')}개")
+    # ── 1단계: 추출
+    st.subheader("① 에셋 추출")
+    rows = extract_assets(uploaded.read(), workdir)
+    st.write(f"슬라이드 {len(rows)}개 추출 완료 "
+             f"(오디오 {sum(1 for r in rows if r['_audio_path'])}개)")
 
-        st.write("② Whisper 전사 + 세그먼트 + 후처리 중...")
-        prog = st.progress(0)
-        for idx, row in enumerate(rows):
-            transcribe(row, audio_dir, seg_dir)
-            prog.progress((idx + 1) / len(rows))
-
-        if do_diff:
-            st.write(f"③ AI Diff 분류 중... (모델: {diff_model})")
-            prog2 = st.progress(0)
-            for idx, row in enumerate(rows):
-                diff_classify(row, model=diff_model)
-                prog2.progress((idx + 1) / len(rows))
-            c_cnt = sum(1 for r in rows if r["차이등급"] == "C")
-            st.write(f"→ 분류 완료 / 검수 필요(C등급): {c_cnt}개")
-
-        if do_notion:
-            st.write("④ Notion DB 기록 중...")
+    # ── 2단계: STT + 후처리
+    st.subheader("② STT 전사 + 후처리")
+    prog = st.progress(0.0)
+    for idx, r in enumerate(rows):
+        if r["_audio_path"]:
             try:
-                push_to_notion(rows)
-                st.write("→ Notion 기록 완료")
+                text, dur = transcribe(client, r["_audio_path"], r["원본 대본(노트)"],
+                                       seg_dir, r["슬라이드 번호"])
+                r["STT 전사(원본)"] = text
+                r["길이(초)"] = dur
+                r["클린 전사"] = clean_transcript(client, text)
             except Exception as e:
-                st.error(f"Notion 기록 실패: {e}")
+                st.error(f"슬라이드 {r['슬라이드 번호']} 전사 실패: {e}")
+        prog.progress((idx + 1) / len(rows))
 
-        status.update(label="✅ 완료!", state="complete")
+    # ── 3단계: Diff 분류
+    if run_diff:
+        st.subheader("③ Diff 비교/분류")
+        prog2 = st.progress(0.0)
+        for idx, r in enumerate(rows):
+            if r["클린 전사"] or r["원본 대본(노트)"]:
+                try:
+                    r.update(diff_classify(client, r, model=diff_model))
+                except Exception as e:
+                    st.error(f"슬라이드 {r['슬라이드 번호']} Diff 실패: {e}")
+            prog2.progress((idx + 1) / len(rows))
 
-    # 결과 미리보기 + 다운로드
+    # ── 결과 미리보기
     st.subheader("결과 미리보기")
-    st.dataframe(
-        [{"Slide": r["Slide#"], "등급": r["차이등급"], "검수": "⚠️" if r["검수필요"] else "",
-          "Diff요약": r["Diff요약"][:60], "확정KR": r["확정KR대본"][:60]} for r in rows],
-        use_container_width=True)
+    preview_cols = ["슬라이드 번호", "차이 등급", "검수 필요", "Diff 요약",
+                    "클린 전사", "확정 KR 대본"]
+    st.dataframe([{k: r.get(k, "") for k in preview_cols} for r in rows],
+                 use_container_width=True)
 
-    if do_diff:
-        review_rows = [r for r in rows if r["검수필요"]]
-        if review_rows:
-            st.warning(f"사람 검수가 필요한 C등급 슬라이드: "
-                       f"{', '.join('Slide '+str(r['Slide#']) for r in review_rows)}")
+    # ── 다운로드
+    csv_bytes = make_csv(rows)
+    st.download_button("⬇️ master.csv 다운로드", data=csv_bytes,
+                       file_name="master.csv", mime="text/csv")
+    st.download_button("⬇️ assets.zip 다운로드", data=make_zip(workdir, csv_bytes),
+                       file_name="assets.zip", mime="application/zip")
 
-    c1, c2 = st.columns(2)
-    c1.download_button("📄 master.csv 다운로드", make_csv(rows), "master.csv", "text/csv")
-    c2.download_button("📦 오디오+세그먼트 ZIP", make_zip(workdir),
-                       "assets.zip", "application/zip")
+    # ── 4: Notion 기록 (에러 메시지 표시 포함)
+    if write_to_notion:
+        st.subheader("④ Notion DB 기록")
+
+        # 4-0. 사전 연결 점검
+        token = st.secrets.get("NOTION_TOKEN")
+        db_id = st.secrets.get("NOTION_DB_ID")
+        if not token or not db_id:
+            st.error("NOTION_TOKEN 또는 NOTION_DB_ID가 Secrets에 없습니다.")
+        else:
+            notion = NotionClient(auth=token)
+            # 연결/토큰/DB ID 즉시 검증
+            try:
+                notion.databases.retrieve(db_id)
+                st.success("Notion DB 연결 확인 완료 ✅")
+            except Exception as e:
+                st.error(
+                    "Notion DB에 접근하지 못했습니다. 아래를 확인하세요:\n"
+                    "1) DB ··· → 연결(Connections)에 통합이 추가되었는지\n"
+                    "2) NOTION_DB_ID가 뷰가 아닌 DB URL의 32자리인지\n"
+                    "3) NOTION_TOKEN(ntn_...)이 올바른지"
+                )
+                st.exception(e)               # 전체 traceback 표시
+                st.stop()
+
+            # 4-1. 슬라이드별 기록 (개별 성공/실패 표시)
+            ok, fail = 0, 0
+            for r in rows:
+                try:
+                    result = push_to_notion(notion, db_id, r, did_diff=run_diff)
+                    ok += 1
+                except Exception as e:
+                    fail += 1
+                    st.error(f"슬라이드 {r.get('슬라이드 번호')} 기록 실패: {e}")
+                    with st.expander(f"슬라이드 {r.get('슬라이드 번호')} 상세 오류"):
+                        st.code("".join(traceback.format_exception(type(e), e, e.__traceback__)))
+            if fail == 0:
+                st.success(f"Notion 기록 완료 ✅ (총 {ok}건)")
+            else:
+                st.warning(f"Notion 기록: 성공 {ok} / 실패 {fail} — 위 오류 메시지를 확인하세요.")
+
+    st.balloons()
