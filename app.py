@@ -327,19 +327,18 @@ if run and uploaded is not None:
                     st.error(f"슬라이드 {r['슬라이드 번호']} Diff 실패: {e}")
             prog2.progress((idx + 1) / len(rows))
 
-    # ── 결과 미리보기
-    st.subheader("결과 미리보기")
+    # ── 산출물 계산 후 session_state에 저장
+    #    (다운로드 버튼 클릭 시 Streamlit이 스크립트를 재실행하는데,
+    #     결과를 session_state에 넣어두면 재실행에도 두 버튼이 모두 유지된다.)
+    csv_bytes = make_csv(rows)
+    zip_bytes = make_zip(workdir, csv_bytes)
     preview_cols = ["슬라이드 번호", "차이 등급", "검수 필요", "Diff 요약",
                     "클린 전사", "확정 KR 대본"]
-    st.dataframe([{k: r.get(k, "") for k in preview_cols} for r in rows],
-                 use_container_width=True)
-
-    # ── 다운로드
-    csv_bytes = make_csv(rows)
-    st.download_button("⬇️ master.csv 다운로드", data=csv_bytes,
-                       file_name="master.csv", mime="text/csv")
-    st.download_button("⬇️ assets.zip 다운로드", data=make_zip(workdir, csv_bytes),
-                       file_name="assets.zip", mime="application/zip")
+    st.session_state["results"] = {
+        "csv": csv_bytes,
+        "zip": zip_bytes,
+        "preview": [{k: r.get(k, "") for k in preview_cols} for r in rows],
+    }
 
     # ── 4: Notion 기록 (에러 메시지 표시 포함)
     if write_to_notion:
@@ -383,3 +382,23 @@ if run and uploaded is not None:
                 st.warning(f"Notion 기록: 성공 {ok} / 실패 {fail} — 위 오류 메시지를 확인하세요.")
 
     st.balloons()
+
+
+# ─────────────────────────────────────────────────────────────
+# 결과 미리보기 & 다운로드
+#   if run 블록 '밖'에서 렌더링한다. 다운로드 버튼을 누르면 스크립트가
+#   재실행되고 run=False가 되어 위 처리 블록은 건너뛰지만, 아래 블록은
+#   session_state에 저장된 결과로 매번 다시 그려지므로 두 파일 모두
+#   연속해서 내려받을 수 있다.
+# ─────────────────────────────────────────────────────────────
+if "results" in st.session_state:
+    res = st.session_state["results"]
+    st.subheader("결과 미리보기 & 다운로드")
+    st.dataframe(res["preview"], use_container_width=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        st.download_button("⬇️ master.csv 다운로드", data=res["csv"],
+                           file_name="master.csv", mime="text/csv", key="dl_csv")
+    with c2:
+        st.download_button("⬇️ assets.zip 다운로드", data=res["zip"],
+                           file_name="assets.zip", mime="application/zip", key="dl_zip")
